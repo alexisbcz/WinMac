@@ -15,19 +15,22 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# The checks that need neither Windows nor Wine. The full build and the GPU tests
+# run on a Mac (tools/macos/test-wine.sh); see DEVELOPING.md.
 jobs:
   check:
-    runs-on: windows-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
+      # The version pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
+      # Nothing from a game is ever committed (docs/asset-policy.md).
+      - name: Asset policy
+        run: cargo xtask policy
+      - name: xtask tests
+        run: cargo test -p xtask --locked
+      # Texture layouts and codecs, BCPack among them.
+      - name: Format tests
+        run: cargo test -p winmac-formats --lib --locked
