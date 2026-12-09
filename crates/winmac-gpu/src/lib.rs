@@ -70,6 +70,8 @@ pub mod console;
 mod copy_back_race;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+// mac: `WINMAC_HEAP_PROFILE=1`, a diagnostic: who holds our own heap.
+pub mod heapprof;
 // mac: `WINMAC_DEPTH_TOUCH_LOG=1`, log only.
 mod depth_touch;
 pub mod descriptor;

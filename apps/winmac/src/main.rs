@@ -168,8 +168,15 @@ enum Console {
 #[global_allocator]
 static ALLOC: winmac_gpu::CountingAlloc = winmac_gpu::CountingAlloc;
 
+/// mac (`WINMAC_HEAP_PROFILE=1`, a diagnostic): the system allocator, counted and its call sites
+/// sampled while the switch is on (`winmac_gpu::heapprof`); one relaxed load a call when off.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: winmac_gpu::heapprof::HeapProfile = winmac_gpu::heapprof::HeapProfile;
+
 fn main() -> Result<()> {
     winmac_core::logging::init("info");
+    winmac_gpu::heapprof::init();
     // The audio recorder `run` starts for `WINMAC_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if winmac_hle::modules::audio::capture::child() {
