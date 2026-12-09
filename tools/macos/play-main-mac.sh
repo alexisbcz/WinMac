@@ -95,8 +95,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # until command buffers ran out of memory at ~40 minutes; packed, the buffer heaps stay flat. 0 turns it off.
   d WINMAC_METAL_SHADOW_SLABS 1
   # Those shadows are copied again from title memory before each submission, so the title's per-frame typed data does
-  # not freeze (vehicles' headlamps flashed every other frame without it). 0 turns it off.
-  d WINMAC_METAL_SHADOW_REFRESH 1
+  # not freeze (vehicles' headlamps flashed every other frame without it). "spans" copies them with one read for each
+  # run of shadows lying close together instead of one system call a shadow: in scenes with more than 10,000 shadows
+  # the copy a shadow at a time took 65 of an 85 ms frame on the render thread (10-12 fps); with spans the frame stays
+  # GPU-bound (47 ms, 20-21 fps on a 24 GB M5 Pro). 1 copies a shadow at a time, 0 turns it off.
+  d WINMAC_METAL_SHADOW_REFRESH spans
   # Distant trees and buildings no longer pop in and out: the meshlet cull 4fb41636's indirect dispatch read a stale group
   # count when the passes that fill it were in the same command buffer, so the command buffer is committed in front of it
   # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut], empty turns it off). ":cut" commits without waiting for the GPU (waiting

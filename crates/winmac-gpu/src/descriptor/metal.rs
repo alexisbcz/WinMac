@@ -2493,6 +2493,7 @@ fn shadow_typed_view(
             source: (address, src_bytes as usize, cpu, widen_w),
         },
     );
+    SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
     SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
     SHADOW_TYPED_BYTES[0].fetch_add(alloc_len, Ordering::Relaxed);
     SHADOW_TYPED_BYTES[1].fetch_add(dst_bytes as usize, Ordering::Relaxed);
@@ -2504,26 +2505,179 @@ fn shadow_typed_view(
 /// view of the same address, size and format is given that copy: a typed view the title rewrites every frame (a ring
 /// of per-frame slots, read through an RGB32 or an unaligned view) kept the bytes of the frame it was first made in.
 /// Under 1 MiB of shadows at the night save.
+///
+/// mac: `1` reads each shadow with a `ReadProcessMemory` call of its own (a system call through Wine and Rosetta);
+/// the shadows leave only with their wrap, and the title submits 7 to 18 times a frame. In scenes with many shadows
+/// (10-15k) the refresh took 65 of an 85 ms frame on the title's render thread. `WINMAC_METAL_SHADOW_REFRESH=spans`
+/// copies the same, every
+/// shadow before every submission, with one call for each run of shadows lying within [`SPAN_GAP`] bytes of one
+/// another ([`plan_spans`]; a run whose read fails is read shadow by shadow), and writes a shadow's buffer only where
+/// its bytes changed. Measured in the same scenes: 10.9k shadows in 1.9k
+/// runs, the frame GPU-bound again (47 ms, against 85 with `1`). (A refresh of only the shadows that changed lately was
+/// tried and dropped: nearly every shadow changes within seconds, and the few left out showed stale bytes, textures
+/// flashing.)
 pub(crate) fn refresh_shadow_typed() {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = std::env::var("WINMAC_METAL_SHADOW_REFRESH").as_deref() == Ok("1");
-        if on {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Off,
+        All,
+        Spans,
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("WINMAC_METAL_SHADOW_REFRESH").as_deref() {
+        Ok("1") => {
             tracing::info!("WINMAC_METAL_SHADOW_REFRESH=1: shadow typed views are copied again from title memory before each submission");
+            Mode::All
         }
-        on
+        Ok("spans") => {
+            tracing::info!(
+                "WINMAC_METAL_SHADOW_REFRESH=spans: shadow typed views are copied again from title memory before each submission, one read for each run of shadows within {SPAN_GAP} bytes"
+            );
+            Mode::Spans
+        }
+        _ => Mode::Off,
     });
-    if !on || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
+    if mode == Mode::Off || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
     let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_ref() else { return };
-    let mut tmp = Vec::new();
-    for shadows in map.values() {
-        for s in shadows.values() {
-            let (address, len, cpu, widen) = s.source;
-            let _ = fill_shadow_typed(address, len, cpu, widen, &mut tmp);
+    if mode == Mode::All {
+        let mut tmp = Vec::new();
+        for shadows in map.values() {
+            for s in shadows.values() {
+                let (address, len, cpu, widen) = s.source;
+                let _ = fill_shadow_typed(address, len, cpu, widen, &mut tmp);
+            }
         }
+        return;
+    }
+    // One refresh at a time uses the plan (refreshes from two queues wrote the same buffers before, too).
+    let mut plan = SHADOW_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = &mut *plan;
+    // The generation moves under the write lock with every shadow made or gone, so read here under the read lock it
+    // tells whether the plan's buffers are all still live.
+    let generation = SHADOW_GENERATION.load(Ordering::Relaxed);
+    if plan.generation != Some(generation) {
+        plan.items.clear();
+        for shadows in map.values() {
+            plan.items.extend(shadows.values().map(|s| s.source));
+        }
+        plan.spans = plan_spans(&mut plan.items);
+        plan.generation = Some(generation);
+    }
+    let (mut calls, mut bytes, mut changed) = (0u64, 0u64, 0u64);
+    for &(start, len, ref range) in &plan.spans {
+        plan.tmp.resize(len, 0);
+        calls += 1;
+        bytes += len as u64;
+        let whole = crate::host::read_into(start as *const u8, &mut plan.tmp[..len]);
+        for &(address, n, cpu, widen) in &plan.items[range.clone()] {
+            let src = if whole {
+                let at = (address - start) as usize;
+                &plan.tmp[at..at + n]
+            } else {
+                // A page of the run is not readable: each shadow alone, as `1` reads them.
+                calls += 1;
+                plan.one.resize(n, 0);
+                if !crate::host::read_into(address as *const u8, &mut plan.one[..n]) {
+                    continue;
+                }
+                &plan.one[..n]
+            };
+            let dst_len = widen.map_or(n, |_| n / 12 * 16);
+            // SAFETY: `cpu` is a live shadow's Metal shared buffer memory of at least `dst_len` bytes: the plan was
+            // made at this generation, and the read lock keeps every shadow of it from going meanwhile.
+            let dst = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, dst_len) };
+            changed += copy_if_changed(src, dst, widen) as u64;
+        }
+    }
+    let note = (plan.items.len(), plan.spans.len(), calls, bytes, changed);
+    drop(guard);
+    shadow_refresh_note(note);
+}
+
+/// mac: shadows lying closer than this to the run before them are read with it (`WINMAC_METAL_SHADOW_REFRESH=spans`).
+const SPAN_GAP: u64 = 4096;
+/// A run is not made longer than this (bytes), unless one shadow alone is.
+const SPAN_MAX: u64 = 1 << 20;
+
+/// Moves with every shadow made or gone, under `SHADOW_TYPED`'s write lock.
+static SHADOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The shadows sorted by address and their runs, made again when the generation moves.
+struct ShadowPlan {
+    generation: Option<u64>,
+    items: Vec<(u64, usize, usize, Option<u32>)>,
+    spans: Vec<(u64, usize, std::ops::Range<usize>)>,
+    tmp: Vec<u8>,
+    one: Vec<u8>,
+}
+static SHADOW_PLAN: Mutex<ShadowPlan> =
+    Mutex::new(ShadowPlan { generation: None, items: Vec::new(), spans: Vec::new(), tmp: Vec::new(), one: Vec::new() });
+
+/// Sorts `items` (title address, bytes, ...) by address and cuts them into runs read with one call: (start, bytes,
+/// the items in it). A shadow joins the run before it when it starts within [`SPAN_GAP`] of its end and the run stays
+/// within [`SPAN_MAX`]; shadows may overlap.
+fn plan_spans<T>(items: &mut [(u64, usize, usize, T)]) -> Vec<(u64, usize, std::ops::Range<usize>)> {
+    items.sort_unstable_by_key(|i| i.0);
+    let mut spans: Vec<(u64, usize, std::ops::Range<usize>)> = Vec::new();
+    for (k, item) in items.iter().enumerate() {
+        let end = item.0 + item.1 as u64;
+        if let Some(last) = spans.last_mut() {
+            let last_end = last.0 + last.1 as u64;
+            if item.0 <= last_end.saturating_add(SPAN_GAP) && end.max(last_end) - last.0 <= SPAN_MAX {
+                last.1 = (end.max(last_end) - last.0) as usize;
+                last.2.end = k + 1;
+                continue;
+            }
+        }
+        spans.push((item.0, item.1, k..k + 1));
+    }
+    spans
+}
+
+/// Puts the title's bytes `src` into a shadow's `dst` (widened 12 -> 16 bytes an element, the fourth word `w`, when
+/// `widen` is `Some(w)`) if they differ from what it holds: whether they did.
+fn copy_if_changed(src: &[u8], dst: &mut [u8], widen: Option<u32>) -> bool {
+    match widen {
+        None => {
+            let dst = &mut dst[..src.len()];
+            if dst == src {
+                return false;
+            }
+            dst.copy_from_slice(src);
+            true
+        }
+        Some(w) => {
+            let mut changed = false;
+            for (s, d) in src.chunks_exact(12).zip(dst.chunks_exact_mut(16)) {
+                if d[..12] != *s || d[12..] != w.to_le_bytes() {
+                    d[..12].copy_from_slice(s);
+                    d[12..].copy_from_slice(&w.to_le_bytes());
+                    changed = true;
+                }
+            }
+            changed
+        }
+    }
+}
+
+/// `WINMAC_METAL_SHADOW_REFRESH=spans`: a line every 4096 refreshes, of the last one's shadows and runs and the
+/// average reads, bytes and changed shadows a refresh since the line before.
+fn shadow_refresh_note((shadows, spans, calls, bytes, changed): (usize, usize, u64, u64, u64)) {
+    static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let refresh = SUMS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    SUMS[1].fetch_add(calls, Ordering::Relaxed);
+    SUMS[2].fetch_add(bytes, Ordering::Relaxed);
+    SUMS[3].fetch_add(changed, Ordering::Relaxed);
+    if refresh % 4096 == 0 {
+        let per = |i: usize| SUMS[i].swap(0, Ordering::Relaxed) as f64 / 4096.0;
+        let (calls, bytes, changed) = (per(1), per(2), per(3));
+        tracing::info!(
+            "metal shadow refresh: {shadows} shadows in {spans} runs; a refresh over the last 4096: {calls:.0} reads, {:.2} MiB, {changed:.0} shadows changed",
+            bytes / 1048576.0
+        );
     }
 }
 
@@ -2629,13 +2783,18 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     {
         views.extend(removed.into_values().map(|(view, _)| view));
     }
-    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
-        && let Some(removed) = SHADOW_TYPED
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|m| m.remove(&wrap_id))
-    {
+    // The generation moves under the write lock, so a refresh's plan never holds a shadow that has gone.
+    let removed = (SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0)
+        .then(|| {
+            let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.as_mut().and_then(|m| m.remove(&wrap_id));
+            if removed.is_some() {
+                SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            removed
+        })
+        .flatten();
+    if let Some(removed) = removed {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
         for s in removed.into_values() {
             SHADOW_TYPED_BYTES[0].fetch_sub(s.alloc_bytes, Ordering::Relaxed);
@@ -2960,6 +3119,55 @@ mod tests {
         }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `WINMAC_METAL_SHADOW_REFRESH=changed`: a shadow's bytes are put in only when they differ, widened RGB32
+    /// elements get their fourth word, and a change is reported.
+    #[test]
+    fn shadow_copy_if_changed_copies_only_changes() {
+        let src: Vec<u8> = (0..24u8).collect();
+        let mut dst = vec![0u8; 24];
+        assert!(copy_if_changed(&src, &mut dst, None));
+        assert_eq!(dst, src);
+        assert!(!copy_if_changed(&src, &mut dst, None), "the same bytes again are no change");
+
+        let mut wide = vec![0u8; 32];
+        assert!(copy_if_changed(&src, &mut wide, Some(1)));
+        assert_eq!(&wide[..12], &src[..12]);
+        assert_eq!(&wide[12..16], &1u32.to_le_bytes());
+        assert_eq!(&wide[16..28], &src[12..24]);
+        assert_eq!(&wide[28..32], &1u32.to_le_bytes());
+        assert!(!copy_if_changed(&src, &mut wide, Some(1)));
+        let mut later = src.clone();
+        later[13] = 99;
+        assert!(copy_if_changed(&later, &mut wide, Some(1)));
+        assert_eq!(wide[17], 99);
+    }
+
+    /// `WINMAC_METAL_SHADOW_REFRESH=spans`: shadows are sorted by address; close ones (overlapping, touching or
+    /// within `SPAN_GAP`) share a run, far ones and those past `SPAN_MAX` start their own.
+    #[test]
+    fn plan_spans_joins_close_shadows() {
+        let base = 0x1_0000_0000u64;
+        let mut items = vec![
+            (base + 10_000, 100, 3, ()),
+            (base, 64, 1, ()),
+            (base + 32, 64, 2, ()),
+            (base + 96 + SPAN_GAP, 16, 4, ()),
+            (base + (8 << 20), 1300, 5, ()),
+            (base + (8 << 20) + 1300, SPAN_MAX as usize, 6, ()),
+        ];
+        let spans = plan_spans(&mut items);
+        assert_eq!(items.iter().map(|i| i.2).collect::<Vec<_>>(), vec![1, 2, 4, 3, 5, 6], "sorted by address");
+        assert_eq!(spans[0], (base, 96 + SPAN_GAP as usize + 16, 0..3), "overlapping and within the gap");
+        assert_eq!(spans[1], (base + 10_000, 100, 3..4), "past the gap");
+        assert_eq!(spans[2], (base + (8 << 20), 1300, 4..5));
+        assert_eq!(spans[3], (base + (8 << 20) + 1300, SPAN_MAX as usize, 5..6), "the run would pass SPAN_MAX");
+        for (start, len, range) in &spans {
+            for i in &items[range.clone()] {
+                assert!(i.0 >= *start && i.0 + i.1 as u64 <= start + *len as u64, "each shadow lies in its run");
+            }
+        }
     }
 
     /// `WINMAC_METAL_SHADOW_SLABS=1`: two small RGB32 shadows land in one
