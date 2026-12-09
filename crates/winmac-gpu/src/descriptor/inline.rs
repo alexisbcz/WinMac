@@ -103,12 +103,41 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// `WINMAC_VIEW_SHAPE_PADDING=0` leaves the padding words of a shape as the title had them
+/// (as until 10 December 2026: see [`shape_of`]).
+fn padding_cleared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_VIEW_SHAPE_PADDING").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// A placed view's shape and its address.
+///
+/// mac (10 December 2026): the words of the two descriptions that are padding between their
+/// fields are 0 in the shape. The title fills its descriptions field by field on its stack, so
+/// those words hold whatever was there: nearly every view of a buffer was a shape of its own
+/// (2.36 million shapes after six minutes of walking, 232 bytes each in the list and the index,
+/// and past [`SHAPES`] every such view an entry of the view table, which nothing releases).
+/// The padding: word 1 of the resource description (after its dimension, before the 8-byte
+/// alignment) and its last word (after the flags); word 3 of a shader view's description
+/// (before its union, which holds 8-byte fields); word 9 of a buffer view's (after the flags of
+/// the buffer member, the union's other members reach further). Nothing reads them: the view's
+/// first ten words are taken as the D3D12 structure wherever they are used.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    let mut resource = *resource;
+    if padding_cleared() {
+        (resource[1], resource[13]) = (0, 0);
+        if !unordered {
+            rest[3] = 0;
+        }
+        // The view dimension: buffer (1) for shader and unordered views alike.
+        if rest[1] == 1 {
+            rest[9] = 0;
+        }
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -125,6 +154,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         return None;
     }
     let at = shapes.list.len() as u32;
+    // `WINMAC_HEAP_PROFILE`: what a new shape is, at each doubling of their number.
+    if crate::heapprof::on() && at >= 1024 && at.is_power_of_two() {
+        tracing::info!("heap profile: placed shape {at}: unordered {}, resource {:x?}, view {:x?}", shape.0, shape.1, shape.2);
+    }
     shapes.list.push(shape);
     shapes.index.insert(shape, at);
     Some(at)
@@ -226,8 +259,10 @@ mod tests {
     /// another; memory past 1 TiB is a table entry.
     #[test]
     fn placed_views_share_a_shape() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
+        desc[3] = 0;
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         // (An address of title memory: the made-up word 11 had bit 62, a mip handle's.)
         (desc[10], desc[11]) = (0x4940_0000, 0xd);
@@ -254,8 +289,10 @@ mod tests {
     /// kind of its own, and reads back with its handle.
     #[test]
     fn mip_handle_views_are_named_whole() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
+        desc[3] = 0;
         // Generation 0x1234, index 0x56_789a.
         let handle = crate::mips::HANDLE | 0x1234 << 24 | 0x56_789a;
         (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
@@ -284,5 +321,37 @@ mod tests {
         assert_eq!(kind(GENERATIONS), 0);
         assert!(!current(5, 1));
         assert_eq!(view_of(5, 1), None);
+    }
+
+    /// The padding words of the two descriptions are no part of a shape: views alike but for what
+    /// the title's stack left in them are one shape, and read back with those words 0. A texture
+    /// view's word 9 is a field of its union and stays.
+    #[test]
+    fn padding_is_no_part_of_a_shape() {
+        let shape = |unordered: bool, resource: [u32; 14], desc: [u32; 16]| {
+            let [i, generation] = words(&View::Placed(unordered, resource, desc), true).expect("fits");
+            (payload(i, generation) >> PLACED_ADDRESS_BITS, view_of(i, generation))
+        };
+        // A buffer and a view of it (dimension 1), at an address of title memory.
+        let mut resource: [u32; 14] = [1, 0, 0, 0, 0x5ee3_0044, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut desc: [u32; 16] = [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4950_0000, 0xd, 0x16, 0, 0, 0];
+        let (clean, back) = shape(false, resource, desc);
+        assert_eq!(back, Some(View::Placed(false, resource, desc)));
+        let (plain_resource, plain_desc) = (resource, desc);
+        (resource[1], resource[13], desc[3], desc[9]) = (0x3d77_27ff, 0x0af0_6950, 0x3b80_0000, 0x3d5c_9fff);
+        let (dirty, back) = shape(false, resource, desc);
+        assert_eq!(dirty, clean, "one shape whatever the padding holds");
+        assert_eq!(back, Some(View::Placed(false, plain_resource, plain_desc)));
+        // An unordered view's word 3 is the high half of its first element.
+        let (first, _) = shape(true, plain_resource, plain_desc);
+        let mut other = plain_desc;
+        other[3] = 1;
+        assert_ne!(shape(true, plain_resource, other).0, first);
+        // A texture view (dimension 4): word 9 is kept.
+        let mut texture = plain_desc;
+        texture[1] = 4;
+        let (a, _) = shape(false, plain_resource, texture);
+        texture[9] = 7;
+        assert_ne!(shape(false, plain_resource, texture).0, a);
     }
 }
