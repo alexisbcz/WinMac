@@ -2760,7 +2760,9 @@ static uint64_t ir_compat_flags(void)
     if (forced && forced[0]) return (uint64_t)strtoull(forced, NULL, 0);
     int family = gpu_family;
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
+    // 0x100 stays off on Apple 7/8/9: there it gave flat-colour panels and a
+    // black world (zeroed deferred lighting) on an M3 Max.
+    if (family < 1010) flags |= 8 | 32;
     if (native_samples) flags |= 32;
     return flags;
 }
@@ -4143,7 +4145,8 @@ static const char *AMBIENT_SOURCE =
     "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
     "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
     "    float age = 0.001f;\n"
-    "    if (was.w > 0.0f && !jumped) { age = was.w + s.dt; mean = mix(was.xyz, mean, s.follow); }\n"
+    "    if (was.w > 0.0f && !jumped && all(isfinite(was.xyz))) { age = was.w + s.dt; mean = mix(was.xyz, mean, s.follow); }\n"
+    "    if (!all(isfinite(mean))) { mean = float3(0.0f); age = 0.001f; }\n"
     "    cells[CELLS] = float4(mean, age);\n"
     "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
     "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
@@ -4302,7 +4305,11 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:nil error:&e];
+        // Safe math: the kernels' NaN checks (sane, clamp) must survive, or one NaN
+        // from the title's images stays in the running mean and lights nothing.
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        co.mathMode = MTLMathModeSafe;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int i = 0; i < 7; i++) {
