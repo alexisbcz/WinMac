@@ -2135,6 +2135,77 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
     }];
 }
 
+// The present without waiting for the screen (WINMAC_METAL_ASYNC_PRESENT, on unless 0). The frame's pictures (the made
+// one and the real one) are drawn into textures of a ring of AP_SLOTS; a thread of its own takes the drawables, which
+// waits until the screen gives one back, and copies them in on a queue of its own. The title's thread goes on to its
+// next frame meanwhile, so the GPU is not left idle while two drawables are held by frame generation. Shared events
+// order the two queues: `ap_ready` N when frame N's pictures are drawn, `ap_used` N when they are copied out; a slot is
+// drawn again only after its frame was copied out (GPU wait), and at most AP_SLOTS - 1 frames wait for the thread.
+#define AP_SLOTS 3
+static int ap_on_flag = -1;
+static int ap_on(void)
+{
+    if (ap_on_flag < 0) { const char *e = getenv("WINMAC_METAL_ASYNC_PRESENT"); ap_on_flag = !(e && !strcmp(e, "0")); }
+    return ap_on_flag;
+}
+static id<MTLTexture> ap_real[AP_SLOTS], ap_made[AP_SLOTS];
+static u64 ap_frame;
+static id<MTLSharedEvent> ap_ready, ap_used;
+static id<MTLCommandQueue> ap_queue;
+static dispatch_queue_t ap_thread;
+static dispatch_semaphore_t ap_room;
+static void ap_init(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ap_ready = [device newSharedEvent];
+        ap_used = [device newSharedEvent];
+        ap_queue = [device newCommandQueue];
+        ap_thread = dispatch_queue_create("winmac.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        ap_room = dispatch_semaphore_create(AP_SLOTS - 1);
+        fprintf(stderr, "winmac_metal: present on its own thread (%d slots)\n", AP_SLOTS);
+    });
+}
+static id<MTLTexture> ap_tex(id<MTLTexture> __strong *slot, NSUInteger w, NSUInteger h)
+{
+    id<MTLTexture> t = *slot;
+    if (t && t.width == w && t.height == h) return t;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    *slot = [device newTextureWithDescriptor:d];
+    return *slot;
+}
+static void ap_copy(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to)
+{
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = to;
+    p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:p];
+    [enc setRenderPipelineState:present_pipeline];
+    [enc setFragmentTexture:from atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+// On the present thread: frame `n`'s pictures to the screen, the made one first and the real one `pace` seconds after.
+static void ap_show(u64 n, id<MTLTexture> made, id<MTLTexture> real, double pace)
+{
+    @autoreleasepool {
+        id<CAMetalDrawable> dm = made ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> dr = [layer nextDrawable];
+        id<MTLCommandBuffer> cb = [ap_queue commandBuffer];
+        [cb encodeWaitForEvent:ap_ready value:n];
+        if (dm) ap_copy(cb, made, dm.texture);
+        if (dr) ap_copy(cb, real, dr.texture);
+        [cb encodeSignalEvent:ap_used value:n];
+        if (dm) [cb presentDrawable:dm];
+        if (dr) { if (dm && pace > 0) [cb presentDrawable:dr afterMinimumDuration:pace]; else [cb presentDrawable:dr]; }
+        [cb commit];
+    }
+    dispatch_semaphore_signal(ap_room);
+}
+
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static NTSTATUS present(void *p)
@@ -2154,17 +2225,32 @@ static NTSTATUS present(void *p)
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        a->waited_ns = now_ns() - asked;
-        if (!drawable) {
-            drawable_interp = nil;
-            a->cpu_ns = now_ns() - start;
-            return 0;
+        int async = ap_on() && make_present_pipeline() != nil;
+        id<CAMetalDrawable> drawable_interp = nil, drawable = nil;
+        id<MTLTexture> target = nil, made_target = nil;
+        u64 ap_n = 0;
+        NSUInteger ap_w = 1, ap_h = 1;
+        if (async) {
+            ap_init();
+            dispatch_semaphore_wait(ap_room, DISPATCH_TIME_FOREVER);
+            CGSize ds = layer.drawableSize;
+            if (ds.width >= 1) ap_w = (NSUInteger)ds.width;
+            if (ds.height >= 1) ap_h = (NSUInteger)ds.height;
+            a->waited_ns = now_ns() - asked;
+        } else {
+            drawable_interp = want_fg ? [layer nextDrawable] : nil;
+            drawable = [layer nextDrawable];
+            a->waited_ns = now_ns() - asked;
+            if (!drawable) {
+                drawable_interp = nil;
+                a->cpu_ns = now_ns() - start;
+                return 0;
+            }
+            target = drawable.texture;
+            made_target = drawable_interp.texture;
         }
-        id<MTLTexture> target = drawable.texture;
+        int made_shown = 0;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
         if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline();
@@ -2180,6 +2266,13 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        if (async) {
+            ap_n = ++ap_frame;
+            unsigned s = (unsigned)(ap_n % AP_SLOTS);
+            target = ap_tex(&ap_real[s], ap_w, ap_h);
+            made_target = want_fg ? ap_tex(&ap_made[s], ap_w, ap_h) : nil;
+        }
+        pass.colorAttachments[0].texture = target;
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
@@ -2211,7 +2304,7 @@ static NTSTATUS present(void *p)
                             && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        if (!prev_matches || !drawable_interp) {
+                        if (!prev_matches || !made_target) {
                             id<MTLTexture> seed = mfx_ensure_private_tex(
                                 &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                                 out_w, out_h, src.pixelFormat, col_u, nil);
@@ -2268,6 +2361,7 @@ static NTSTATUS present(void *p)
                                 float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                if (async && ap_n > AP_SLOTS) [cb_interp encodeWaitForEvent:ap_used value:ap_n - AP_SLOTS];
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 [fg_blit waitForFence:fence];
                                 [fg_blit copyFromTexture:src sourceSlice:0 sourceLevel:0
@@ -2314,10 +2408,10 @@ static NTSTATUS present(void *p)
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             near_p, far_p, fov_d, dt,
-                                            (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                                            (unsigned long)made_target.width, (unsigned long)made_target.height);
                                 }
 
-                                id<MTLTexture> itarget = drawable_interp.texture;
+                                id<MTLTexture> itarget = made_target;
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2358,8 +2452,9 @@ static NTSTATUS present(void *p)
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
-                                [cb_interp presentDrawable:drawable_interp];
+                                if (!async) [cb_interp presentDrawable:drawable_interp];
                                 [cb_interp commit];
+                                made_shown = 1;
                                 fg_note_shown();
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
@@ -2397,6 +2492,7 @@ static NTSTATUS present(void *p)
             }
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        if (async && ap_n > AP_SLOTS) [commands encodeWaitForEvent:ap_used value:ap_n - AP_SLOTS];
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             os_unfair_lock_lock(&residency_lock);
@@ -2462,9 +2558,18 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
-        if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        else [commands presentDrawable:drawable];
-        [commands commit];
+        if (async) {
+            [commands encodeSignalEvent:ap_ready value:ap_n];
+            [commands commit];
+            id<MTLTexture> made = made_shown ? made_target : nil, real = target;
+            double pace = fg_paced_real ? fg_pace_dt : 0.0;
+            u64 n = ap_n;
+            dispatch_async(ap_thread, ^{ ap_show(n, made, real, pace); });
+        } else {
+            if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
+            else [commands presentDrawable:drawable];
+            [commands commit];
+        }
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
