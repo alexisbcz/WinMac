@@ -385,6 +385,16 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// macOS port: the letter a QWERTY keyboard has at the key of set-1 scan code
+/// `scan` (no extended prefix), as its virtual key; `None` for a key that is no
+/// letter there. Keys read by position mean the same on any layout.
+fn qwerty_letter_at(scan: u32) -> Option<u8> {
+    const ROWS: [(u32, &[u8]); 3] = [(0x10, b"QWERTYUIOP"), (0x1E, b"ASDFGHJKL"), (0x2C, b"ZXCVBNM")];
+    ROWS.iter().find_map(|&(first, letters)| {
+        scan.checked_sub(first).and_then(|i| letters.get(i as usize)).copied()
+    })
+}
+
 /// The stand-in pad from `keys`: the PC layout's table with `pc`, the old one without.
 fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
     let on = |vk: u8| {
@@ -2083,6 +2093,22 @@ mod host {
                     .collect();
             }
             self.refocus.filter(focused, &mut held);
+            // macOS port: the host's letter keys by where they are, not by what they type
+            // (`WINMAC_KEYS_BY_POSITION`, on unless `0`): on an AZERTY Mac, Z Q S D walk
+            // and A is the cover key, as W A S D and Q are on a QWERTY one.
+            static BY_POSITION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BY_POSITION.get_or_init(|| std::env::var("WINMAC_KEYS_BY_POSITION").as_deref() != Ok("0")) {
+                for vk in &mut held {
+                    // SAFETY: plain query.
+                    let scan = unsafe { MapVirtualKeyW(u32::from(*vk), MAPVK_VK_TO_VSC_EX) };
+                    if let Some(letter) = super::qwerty_letter_at(scan) {
+                        *vk = letter;
+                    }
+                }
+                held.sort_unstable();
+                held.dedup();
+                held.retain(|vk| !down.contains(vk));
+            }
             down.extend(held);
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
@@ -2317,6 +2343,20 @@ mod tests {
     use crate::HostPolicy;
     use winmac_loader::Provenance;
     use winmac_pe::ImportSymbol;
+
+    #[test]
+    fn letters_are_read_by_their_place_on_a_qwerty_keyboard() {
+        // The AZERTY keys at QWERTY's W, A, Q and Z places (scan codes 0x11, 0x1E, 0x10, 0x2C).
+        assert_eq!(qwerty_letter_at(0x11), Some(b'W'));
+        assert_eq!(qwerty_letter_at(0x1E), Some(b'A'));
+        assert_eq!(qwerty_letter_at(0x10), Some(b'Q'));
+        assert_eq!(qwerty_letter_at(0x2C), Some(b'Z'));
+        assert_eq!(qwerty_letter_at(0x32), Some(b'M'));
+        // Not letters: digits, [, ;, ',', Space, extended arrows.
+        for scan in [0x02, 0x1A, 0x27, 0x33, 0x39, 0xE048, 0] {
+            assert_eq!(qwerty_letter_at(scan), None, "{scan:#x}");
+        }
+    }
 
     #[derive(Default)]
     struct FakeHost {
