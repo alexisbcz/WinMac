@@ -665,6 +665,8 @@ struct State {
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp (`WINMAC_STEER_RAMP`).
     steer_x: f32,
     last_steer_us: u64,
+    /// macOS port: the keyboard is only the keyboard (`WINMAC_KEYBOARD_ONLY`, gameinput_mac.rs): no stand-in pad.
+    keyboard_only: bool,
 }
 
 pub struct Hub {
@@ -712,6 +714,7 @@ impl Hub {
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
+                keyboard_only: false,
             }),
             returned: Condvar::new(),
         }));
@@ -729,6 +732,7 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, mac::one_pad_from_env());
         hub.state().mac = mac::Mac::from_env();
+        hub.state().keyboard_only = mac::keyboard_only_from_env();
         hub.poll();
         std::thread::spawn(move || {
             // mac: a panic in one poll (the settings menu's, on 9 Dec 2026) ended this thread, and with it every
@@ -849,7 +853,7 @@ impl State {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| {
+        let fallback = (!any_pad && !self.keyboard_only).then(|| {
             let base = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
@@ -887,7 +891,12 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
+        // `WINMAC_KEYBOARD_ONLY`: the keys stay the keyboard's; the one pad has the mouse and the host pads.
+        let base = if self.keyboard_only {
+            mouse
+        } else {
+            merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse)
+        };
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -2392,6 +2401,22 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// `WINMAC_KEYBOARD_ONLY`: keys reach the keyboard device and no stand-in pad stands for them.
+    #[test]
+    fn keyboard_only_leaves_no_stand_in_pad() {
+        let (hub, host) = fake();
+        hub.state().keyboard_only = true;
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+        let w = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        // SAFETY: a reading the hub handed out and keeps.
+        match unsafe { &(*w).value } {
+            Value::Keys(keys) => assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'W']),
+            Value::Pad(_) => panic!("a pad reading from the keyboard"),
+        }
     }
 
     fn key(virtual_key: u8) -> KeyState {

@@ -1012,6 +1012,17 @@ impl Mac {
     }
 }
 
+/// Whether the keyboard is only a keyboard (`WINMAC_KEYBOARD_ONLY=1`): no stand-in pad is made from the keys, so a
+/// title that reads keyboards itself sees keys alone and may show its own key prompts instead of pad buttons. A
+/// title that reads pads only gets no input from the keys then (a host pad and the mouse still work).
+pub(super) fn keyboard_only_from_env() -> bool {
+    let on = std::env::var("WINMAC_KEYBOARD_ONLY").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+    if on {
+        tracing::info!("keyboard only: no stand-in pad from the keys; the title reads the keyboard itself (WINMAC_KEYBOARD_ONLY)");
+    }
+    on
+}
+
 /// Whether the title sees one pad (`WINMAC_ONE_PAD=1`); see the module notes.
 pub(super) fn one_pad_from_env() -> bool {
     let on = std::env::var("WINMAC_ONE_PAD").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
