@@ -285,15 +285,11 @@ impl Lower<'_> {
             Some((v, base)) if v == x => base,
             _ => {
                 let base = (self.exchange.lanes & 1) * per_set;
-                // The thread's own slot; the relabelled id is below the
-                // set's size while host waves hold aligned runs of ids, and
-                // is held there otherwise so no store leaves the array.
-                let n = self.s.m.i32(per_set);
-                let inside = self.s.m.cmp(c, pred::IULT, flat, n);
-                let zero = self.s.m.i32(0);
-                let own = self.s.m.select(c, inside, flat, zero);
+                // In halves, flat = (first & !31) + lane32. Even for a
+                // partial host wave this is below ceil(threads / 32) * 32,
+                // and per_set rounds up to the next multiple of 64.
                 let k = self.s.m.i32(base);
-                let own = self.s.m.bin(c, Bin::Add, own, k);
+                let own = self.s.m.bin(c, Bin::Add, flat, k);
                 let at = self.s.m.element(c, slots, own);
                 self.s.m.store(c, at, x);
                 self.exchange_barrier(c);
@@ -306,13 +302,14 @@ impl Lower<'_> {
         // The slot of that lane of the reader's console wave.
         let c = self.cur;
         let (wave, in_wave) = (self.s.m.i32(!63), self.s.m.i32(63));
-        let first = self.s.m.bin(c, Bin::And, flat, wave);
         let lane = self.s.m.bin(c, Bin::And, lane, in_wave);
-        let from = self.s.m.bin(c, Bin::Or, first, lane);
-        let n = self.s.m.i32(per_set);
-        let inside = self.s.m.cmp(c, pred::IULT, from, n);
-        let zero = self.s.m.i32(0);
-        let from = self.s.m.select(c, inside, from, zero);
+        let from = if per_set == 64 {
+            lane
+        } else {
+            // Replacing flat's low six bits stays in the same 64-slot set.
+            let first = self.s.m.bin(c, Bin::And, flat, wave);
+            self.s.m.bin(c, Bin::Or, first, lane)
+        };
         let k = self.s.m.i32(base);
         let from = self.s.m.bin(c, Bin::Add, from, k);
         let at = self.s.m.element(c, slots, from);
@@ -519,16 +516,12 @@ impl Lower<'_> {
         let slots = self.s.m.global(&name, arr, 3);
         self.exchange.made += 1;
         let flat = self.relabelled_flat();
-        let (five, n, zero) = (self.s.m.i32(5), self.s.m.i32(waves), self.s.m.i32(0));
+        let five = self.s.m.i32(5);
         let wave = self.s.m.bin(at, Bin::LShr, flat, five);
-        let inside = self.s.m.cmp(at, pred::IULT, wave, n);
-        let wave = self.s.m.select(at, inside, wave, zero);
         let own = self.s.m.element(at, slots, wave);
         self.s.m.store(at, own, x);
         self.exchange_barrier(at);
-        let (even, one) = (self.s.m.i32(!1), self.s.m.i32(1));
-        let lower = self.s.m.bin(at, Bin::And, wave, even);
-        let upper = self.s.m.bin(at, Bin::Or, wave, one);
+        let (lower, upper) = self.exchange_pair(at, wave, waves);
         let from = self.s.m.element(at, slots, lower);
         let lo = self.s.m.load(at, from);
         let from = self.s.m.element(at, slots, upper);
@@ -550,6 +543,17 @@ impl Lower<'_> {
         (lo, hi)
     }
 
+    /// Two slots per console wave. With just one pair, both read addresses
+    /// are constants for every thread, including a partial final half.
+    fn exchange_pair(&mut self, at: usize, wave: V, waves: u32) -> (V, V) {
+        let one = self.s.m.i32(1);
+        if waves == 2 {
+            return (self.s.m.i32(0), one);
+        }
+        let even = self.s.m.i32(!1);
+        (self.s.m.bin(at, Bin::And, wave, even), self.s.m.bin(at, Bin::Or, wave, one))
+    }
+
     /// [`Lower::exchanged_halves`] of several dwords at one barrier: `xs[i]`
     /// (the same in every lane of a host wave) as the lower and the upper
     /// half of the reader's console wave hold it, `missing[i]` for an upper
@@ -565,11 +569,9 @@ impl Lower<'_> {
         let slots = self.s.m.global(&name, arr, 3);
         self.exchange.made += 1;
         let flat = self.relabelled_flat();
-        let (five, k, zero) = (self.s.m.i32(5), self.s.m.i32(waves), self.s.m.i32(0));
+        let five = self.s.m.i32(5);
         let wave = self.s.m.bin(at, Bin::LShr, flat, five);
-        let inside = self.s.m.cmp(at, pred::IULT, wave, k);
-        let wave = self.s.m.select(at, inside, wave, zero);
-        let (even, one, width) = (self.s.m.i32(!1), self.s.m.i32(1), self.s.m.i32(n));
+        let width = self.s.m.i32(n);
         let slot = |l: &mut Self, w: V, i: u32| {
             let base = l.s.m.bin(at, Bin::Mul, w, width);
             let i = l.s.m.i32(i);
@@ -581,8 +583,7 @@ impl Lower<'_> {
             self.s.m.store(at, own, x);
         }
         self.exchange_barrier(at);
-        let lower = self.s.m.bin(at, Bin::And, wave, even);
-        let upper = self.s.m.bin(at, Bin::Or, wave, one);
+        let (lower, upper) = self.exchange_pair(at, wave, waves);
         // The last console wave of a group that ends in its lower half.
         let host_waves = threads.div_ceil(32);
         let there = (host_waves % 2 == 1).then(|| {
@@ -772,10 +773,8 @@ impl Lower<'_> {
             }
         };
         let flat = self.relabelled_flat();
-        let (five, n, zero) = (self.s.m.i32(5), self.s.m.i32(host_waves), self.s.m.i32(0));
+        let five = self.s.m.i32(5);
         let wave = self.s.m.bin(c, Bin::LShr, flat, five);
-        let inside = self.s.m.cmp(c, pred::IULT, wave, n);
-        let wave = self.s.m.select(c, inside, wave, zero);
         let own = self.s.m.element(c, slots, wave);
         self.s.m.store(c, own, wave_bits);
         self.exchange_barrier(c);

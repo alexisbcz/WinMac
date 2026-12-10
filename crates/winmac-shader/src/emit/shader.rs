@@ -719,6 +719,9 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
+        if self.wave_size == Some(32) && self.threads.is_some() {
+            self.m.merge_exchange_barriers();
+        }
         let passes = self.clean;
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))

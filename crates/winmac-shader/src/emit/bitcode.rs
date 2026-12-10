@@ -12,6 +12,7 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module, off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+mod exchange_barriers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
