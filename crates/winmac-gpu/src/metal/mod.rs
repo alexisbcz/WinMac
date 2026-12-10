@@ -274,6 +274,13 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// `WINMAC_HOT`: binds of pipeline `old` take `fresh` instead (0: `old` again). `fresh` stays alive.
+    pub(crate) fn swap_pipeline(&self, old: Handle, fresh: Handle) {
+        let mut a = bridge::SwapArgs { old, fresh };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Swap, &mut a) };
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {

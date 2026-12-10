@@ -267,7 +267,8 @@ impl Shader {
                                 && winmac_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
-                    if !keep {
+                    // `WINMAC_HOT`: kept, to be translated again while the title runs.
+                    if !keep && !crate::pipeline::metal::hot::on() {
                         *container = Vec::new();
                     }
                     done
@@ -559,6 +560,18 @@ type LinkedKey = ([u8; 32], Option<[u8; 32]>);
 
 #[cfg(windows)]
 impl Shader {
+    /// `WINMAC_HOT`: the console container's bytes (from the spill folder if they went there), its
+    /// translation's own options if it has them, and its translation (empty bytes: gone).
+    pub(crate) fn for_hot(&self) -> (Vec<u8>, Option<winmac_shader::emit::Options>) {
+        let mut bytes = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if bytes.is_empty()
+            && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
+        {
+            bytes = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+        }
+        (bytes, self.options)
+    }
+
     fn with_translation(&self, translated: Translated) -> Arc<Shader> {
         let cell = OnceLock::new();
         let _ = cell.set(Some(translated));

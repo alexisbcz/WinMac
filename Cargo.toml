@@ -62,6 +62,16 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
+# The translator alone, rebuilt again and again for the running title (`tools/macos/hot-shader.sh`,
+# `WINMAC_HOT`): release optimisation, built incrementally and without debug info, so an edit of the
+# translator is a short build.
+[profile.hot]
+inherits = "release"
+debug = false
+incremental = true
+codegen-units = 256
+strip = false
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p winmac --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

@@ -50,6 +50,15 @@ pub(crate) enum Call {
     Placed = 21,
     Structure = 22,
     PollMouse = 23,
+    Swap = 24,
+}
+
+/// `swap`'s (`WINMAC_HOT`): binds of pipeline `old` use `fresh` from now on; `fresh` 0 gives `old` back.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SwapArgs {
+    pub(crate) old: u64,
+    pub(crate) fresh: u64,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion

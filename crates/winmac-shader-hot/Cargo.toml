@@ -1,0 +1,17 @@
+[package]
+name = "winmac-shader-hot"
+description = "The shader translator as a library a running title loads again (WINMAC_HOT)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+winmac-shader.workspace = true
+
+[lints]
+workspace = true

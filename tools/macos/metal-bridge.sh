@@ -242,6 +242,27 @@ static u64 now_ns(void)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// WINMAC_HOT (entry 24): pipelines translated again while the title runs are bound in place of the ones
+// the title's lists name. An open-addressed table from the old handle to the new (0: the old again);
+// looked at only once something was swapped. New pipelines are never released (a command buffer may hold one).
+#define SWAP_CAP 16384
+static u64 swap_old[SWAP_CAP], swap_new[SWAP_CAP];
+static _Atomic int swap_any;
+static os_unfair_lock swap_lock = OS_UNFAIR_LOCK_INIT;
+static u64 swap_slot(u64 h)
+{
+    u64 i = (h >> 4) * 0x9E3779B97F4A7C15ull % SWAP_CAP;
+    while (swap_old[i] && swap_old[i] != h) i = (i + 1) % SWAP_CAP;
+    return i;
+}
+static inline id pipe_obj(u64 h)
+{
+    if (__builtin_expect(!atomic_load_explicit(&swap_any, memory_order_relaxed), 1)) return OBJ(h);
+    os_unfair_lock_lock(&swap_lock);
+    u64 i = swap_slot(h), to = swap_old[i] == h ? swap_new[i] : 0;
+    os_unfair_lock_unlock(&swap_lock);
+    return OBJ(to ? to : h);
+}
 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
@@ -5439,7 +5460,7 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:pipe_obj(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -5543,7 +5564,7 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { [compute setComputePipelineState:pipe_obj(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -6278,7 +6299,7 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 fp_rp = o[0];
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
+                if (cur_rpipe != o[0]) { [render setRenderPipelineState:pipe_obj(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -7539,6 +7560,21 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// 24: binds of pipeline `old` use `fresh` from now on (`fresh` 0: `old` again).
+struct swap_args { u64 old, fresh; };
+static NTSTATUS swap_pipe(void *p)
+{
+    struct swap_args *a = p;
+    if (!a->old) return 0;
+    os_unfair_lock_lock(&swap_lock);
+    u64 i = swap_slot(a->old);
+    swap_old[i] = a->old;
+    swap_new[i] = a->fresh;
+    os_unfair_lock_unlock(&swap_lock);
+    atomic_store(&swap_any, 1);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -7564,6 +7600,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     structure,
     poll_mouse,
+    swap_pipe,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

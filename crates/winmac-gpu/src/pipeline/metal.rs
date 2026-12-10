@@ -25,6 +25,8 @@ use winmac_shader::emit::root::{Visibility, with_root_signature};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
+
+pub(crate) mod hot;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
@@ -359,6 +361,7 @@ impl MetalPipeline {
                     if names_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
+                    hot::note_compute(&stages, p.handle, p.threads);
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -434,6 +437,9 @@ impl MetalPipeline {
         // With the bridge's GPU times or frame pipelines: which programs a render pipeline it names holds.
         if names_handles() {
             tracing::info!(handle = format_args!("{:#x}", pipeline.handle), ?shaders, "metal: render pipeline made");
+        }
+        if geometry.is_none() {
+            hot::note_render(&stages, pipeline.handle, pipeline.threads, targets, &inputs, is_mesh);
         }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
