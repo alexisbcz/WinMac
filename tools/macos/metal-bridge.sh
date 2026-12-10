@@ -3120,6 +3120,20 @@ static void conc_drop(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
 }
 
+// A smaller legal ceiling may give a large kernel more registers per thread;
+// a larger one can favour residency. Dispatch keeps the reflected dimensions.
+static NSUInteger compute_thread_limit(const struct pipeline_args *a)
+{
+    const char *value = getenv("WINMAC_METAL_COMPUTE_THREAD_LIMIT");
+    if (!value || *value < '1' || *value > '9') return 0;
+    char *end;
+    unsigned long limit = strtoul(value, &end, 10);
+    if (*end || limit > 1024) return 0;
+    u64 x = a->threads_x, y = a->threads_y, z = a->threads_z;
+    if (!x || !y || !z || x > 1024 / y || x * y > 1024 / z) return 0;
+    return MAX(limit, x * y * z);
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -3137,25 +3151,35 @@ static NTSTATUS make_pipeline(void *p)
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
-        if (use_binary_archive()) {
+        BOOL archive = use_binary_archive();
+        NSUInteger limit = compute_thread_limit(a);
+        if (archive || limit) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.binaryArchives = @[binary_archive];
-            pthread_rwlock_rdlock(&archive_lock);
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-            pthread_rwlock_unlock(&archive_lock);
+            cd.maxTotalThreadsPerThreadgroup = limit;
+            if (archive) {
+                cd.binaryArchives = @[binary_archive];
+                pthread_rwlock_rdlock(&archive_lock);
+                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                pthread_rwlock_unlock(&archive_lock);
+            }
             if (!pipeline) {
                 cd.binaryArchives = nil;
                 pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
-                if (pipeline) {
+                if (pipeline && archive) {
                     pthread_rwlock_wrlock(&archive_lock);
                     [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     mark_archive_dirty();
                 }
             }
-        } else {
+        }
+        if ((!archive && !limit) || (!pipeline && limit)) {
+            if (limit) {
+                fprintf(stderr, "winmac_metal: compute thread limit %lu rejected; using default pipeline\n", (unsigned long)limit);
+                error = nil;
+            }
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
             RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithFunction:function error:&error]);
         }
