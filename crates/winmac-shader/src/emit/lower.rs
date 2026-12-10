@@ -3354,6 +3354,24 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if self.x.mac.fast_math {
+            // Mac (`WINMAC_FAST_MATH=1`): one float test instead of two on the
+            // bits. An operand has exponent bits 0 exactly where its size is
+            // below the least normal, 2^-126, and the smaller size of the two
+            // is below it exactly where one of them is: whether the host
+            // reads a denormal as itself or as 0, the compare says "below";
+            // a NaN operand gives the other's size (`FMin` returns the number),
+            // and two NaNs compare false, as their exponent bits say. The
+            // same result as the bits' test for every pair (measured on the
+            // GPU: every f32 against zeros, denormals, the least normals,
+            // the largest finites, infinities and NaNs of both signs).
+            let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+            let smaller = self.binary(36, fa, fb);
+            let least = self.s.m.f32(0x0080_0000);
+            let z = self.s.m.cmp(c, pred::OLT, smaller, least);
+            let zero = self.s.m.f32(0);
+            return self.s.m.select(c, z, zero, m);
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         let is_zero = |l: &mut Self, v: V| {

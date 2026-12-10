@@ -351,16 +351,28 @@ fn known_operands_take_fewer_instructions() {
 #[test]
 fn unknown_operands_translate_as_without_the_switch() {
     for (what, body) in [
-        ("legacy", vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)]),
         ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
         ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
+    ] {
+        let (off, on, differs) = compare(&body);
+        assert!(!differs && off == on, "{what}: {off} -> {on}");
+    }
+}
+
+/// A legacy multiply that no operand decides takes the switch's general
+/// form (`Lower::legacy_mul`: one float test of the smaller size instead of
+/// two exponent tests on the bits; the same result for every pair).
+#[test]
+fn undecided_legacy_multiplies_take_the_shorter_general_form() {
+    for (what, body) in [
+        ("legacy", vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)]),
         // A negative constant times a converted integer: -0 for 0.
         ("-1.0 by a converted u32", vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, MINUS_ONE, 2)]),
         // A positive constant times what is not converted from an integer.
         ("0.5 by v1", vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)]),
     ] {
         let (off, on, differs) = compare(&body);
-        assert!(!differs && off == on, "{what}: {off} -> {on}");
+        assert!(differs && on < off, "{what}: {off} -> {on}");
     }
 }
 

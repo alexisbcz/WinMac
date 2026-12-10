@@ -977,8 +977,14 @@ mod wide_load_tests {
 /// f16 ulp). D3DMetal's conversion is measured by
 /// `tools/macos/f16-host-probe.sh`. Measured 30 Nov on the M4 Pro: D3DMetal's
 /// f32-to-f16 conversion truncates (217,095 of about 508,000 probed inputs
-/// one f16 step toward zero), so the switch is not exact here and must stay
-/// off (`notes/shader-compare.md`, last section).
+/// one f16 step toward zero), and so does the shader converter of the native
+/// Metal path (every inexact normal result, measured over every f32 on the
+/// same Mac). Nearest-even results therefore no longer use the conversion's
+/// own rounding: the value is put on the f16 grid in f32 arithmetic first
+/// (`Lower::narrow16_grid`), which makes them exact on any host; what is
+/// left is the fused multiply-add's rare tie (one f16 ulp) and the host's
+/// NaN where the exact form keeps the payload of an f32 NaN through a
+/// multiply-add.
 pub(crate) fn f16_host() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
