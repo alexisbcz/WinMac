@@ -2171,6 +2171,11 @@ mod host {
             .filter(|&&(at, _, held)| (at..at + held).contains(&now))
             .map(|&(_, vk, _)| vk)
             .collect();
+        for vk in live_keys() {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
+        }
         let mut menus = lock(menus);
         if !menus.is_empty() {
             let (frames, draws) = winmac_gpu::queue::last_presented();
@@ -2191,6 +2196,74 @@ mod host {
             }
         }
         down
+    }
+
+    /// `WINMAC_KEYS_LIVE=<file>`: keys pressed while the title runs. Each line appended to the file is
+    /// `<key>[+<key>...][:<seconds held>]` (0.2 s unless it says), with the keys of `WINMAC_KEYS`; what
+    /// the file held when the run started is left out. Read at most every 50 ms; held with or without focus.
+    fn live_keys() -> Vec<u8> {
+        struct Live {
+            path: Option<String>,
+            offset: u64,
+            checked: Option<Instant>,
+            held: Vec<(Instant, u8)>,
+        }
+        static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(|| {
+            let path = std::env::var("WINMAC_KEYS_LIVE").ok().filter(|p| !p.is_empty());
+            let offset = path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            if let Some(path) = &path {
+                tracing::info!(path, offset, "WINMAC_KEYS_LIVE: keys read from this file");
+            }
+            Mutex::new(Live {
+                path,
+                offset,
+                checked: None,
+                held: Vec::new(),
+            })
+        });
+        let mut live = lock(&LIVE);
+        let Some(path) = live.path.clone() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        if live.checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50)) {
+            live.checked = Some(now);
+            if let Ok(text) = std::fs::read(&path) {
+                if (text.len() as u64) < live.offset {
+                    live.offset = 0;
+                }
+                let new = &text[live.offset as usize..];
+                if let Some(end) = new.iter().rposition(|&b| b == b'\n') {
+                    let lines = String::from_utf8_lossy(&new[..=end]).into_owned();
+                    live.offset += end as u64 + 1;
+                    for entry in lines.lines().map(str::trim).filter(|e| !e.is_empty()) {
+                        let (keys, held) = match entry.split_once(':') {
+                            Some((keys, held)) => (
+                                keys,
+                                held.trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                                    .unwrap_or(Duration::from_millis(200)),
+                            ),
+                            None => (entry, Duration::from_millis(200)),
+                        };
+                        for key in keys.split('+') {
+                            match super::virtual_key(key) {
+                                Some(vk) => live.held.push((now + held, vk)),
+                                None => tracing::warn!(entry, key, "WINMAC_KEYS_LIVE: a key that does not parse; left out"),
+                            }
+                        }
+                        tracing::info!(entry, "WINMAC_KEYS_LIVE: pressed");
+                    }
+                }
+            }
+        }
+        live.held.retain(|&(until, _)| until > now);
+        live.held.iter().map(|&(_, vk)| vk).collect()
     }
 
     /// Returns the foreground window if it belongs to our process.
